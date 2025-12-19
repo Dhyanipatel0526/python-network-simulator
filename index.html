@@ -1,0 +1,188 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Network Simulator Dashboard</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="wrap">
+    <h1>Python Network Simulator v3</h1>
+    <p class="muted">Now includes <b>Topology Graph View</b> + live link UP/DOWN while the simulation runs.</p>
+
+    <div class="card">
+      <div class="row">
+        <label>Config</label>
+        <select id="config">
+          <option value="configs/failure_demo.json">failure_demo.json (link failure mid-run)</option>
+          <option value="configs/sample_topology.json">sample_topology.json (baseline)</option>
+        </select>
+      </div>
+      <div class="row">
+        <label>Routing</label>
+        <select id="routing">
+          <option value="dijkstra">Dijkstra (link-state)</option>
+          <option value="dv">Distance Vector (DV)</option>
+        </select>
+      </div>
+      <div class="row">
+        <label>Seed</label>
+        <input id="seed" type="number" value="7" />
+      </div>
+      <div class="row">
+        <label>Duration (ms)</label>
+        <input id="until" type="number" value="15000" />
+      </div>
+      <button id="runBtn">Run Simulation</button>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <h2>Topology</h2>
+        <div class="muted small">Green = link up • Red dashed = link down</div>
+        <div id="topology" class="topology"></div>
+      </div>
+
+      <div class="card">
+        <h2>Status</h2>
+        <pre id="status">Not running</pre>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Live Events</h2>
+      <div class="toolbar">
+        <button id="clearBtn">Clear</button>
+        <span class="muted" id="cursorInfo"></span>
+      </div>
+      <div id="events" class="events"></div>
+    </div>
+  </div>
+
+<script>
+let runId = null;
+let cursor = 0;
+let pollTimer = null;
+
+function fmt(ev) {
+  const t = (ev.t_ms/1000).toFixed(3) + "s";
+  const pid = ev.pid;
+  const e = ev.event;
+  const n = ev.node;
+  const d = ev.detail || "";
+  return `[${t}] pid=${pid} ${e} @ ${n} ${d}`;
+}
+
+function autoLayout(nodes, w, h) {
+  // place nodes on a circle
+  const cx = w/2, cy = h/2;
+  const r = Math.min(w, h) * 0.35;
+  const out = {};
+  const N = nodes.length;
+  nodes.forEach((n, i) => {
+    const a = (Math.PI*2*i)/Math.max(1,N);
+    out[n.name] = {x: cx + r*Math.cos(a), y: cy + r*Math.sin(a)};
+  });
+  return out;
+}
+
+function svgEscape(s){ return (s||"").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;"); }
+
+function renderTopo(data) {
+  const box = document.getElementById("topology");
+  const w = box.clientWidth || 520;
+  const h = 360;
+
+  const nodes = data.nodes || [];
+  const links = data.links || [];
+  const cfgPos = data.pos || {};
+  const pos = (Object.keys(cfgPos).length > 0) ? cfgPos : autoLayout(nodes, w, h);
+
+  // build SVG
+  let svg = `<svg viewBox="0 0 ${w} ${h}" width="100%" height="${h}" class="svg">`;
+
+  // links
+  for (const l of links) {
+    const a = pos[l.a], b = pos[l.b];
+    if (!a || !b) continue;
+    const up = !!l.up;
+    const cls = up ? "linkUp" : "linkDown";
+    const midx = (a.x+b.x)/2, midy = (a.y+b.y)/2;
+    const label = `${l.a}–${l.b} | ${l.latency_ms}ms | ${l.bandwidth_mbps}Mbps`;
+    svg += `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" class="${cls}"></line>`;
+    svg += `<text x="${midx}" y="${midy}" class="linkLabel">${svgEscape(label)}</text>`;
+  }
+
+  // nodes
+  for (const n of nodes) {
+    const p = pos[n.name];
+    if (!p) continue;
+    const cls = (n.kind === "host") ? "nodeHost" : "nodeRouter";
+    svg += `<circle cx="${p.x}" cy="${p.y}" r="18" class="${cls}"></circle>`;
+    svg += `<text x="${p.x}" y="${p.y+4}" text-anchor="middle" class="nodeText">${svgEscape(n.name)}</text>`;
+  }
+
+  svg += `</svg>`;
+  box.innerHTML = svg;
+}
+
+async function poll() {
+  if (!runId) return;
+  const s = await fetch(`/api/status/${runId}`).then(r=>r.json());
+  document.getElementById("status").textContent = JSON.stringify(s, null, 2);
+
+  const topo = await fetch(`/api/topology/${runId}`).then(r=>r.json());
+  renderTopo(topo);
+
+  const r = await fetch(`/api/events/${runId}?since=${cursor}&limit=300`).then(r=>r.json());
+  cursor = r.next;
+  document.getElementById("cursorInfo").textContent = `events: ${cursor}`;
+  const box = document.getElementById("events");
+  for (const ev of r.events) {
+    const div = document.createElement("div");
+    div.className = "line";
+    div.textContent = fmt(ev);
+    box.appendChild(div);
+  }
+  box.scrollTop = box.scrollHeight;
+
+  if (!s.done) {
+    pollTimer = setTimeout(poll, 350);
+  } else {
+    // one last topology refresh for final state
+    const topo2 = await fetch(`/api/topology/${runId}`).then(r=>r.json());
+    renderTopo(topo2);
+  }
+}
+
+document.getElementById("runBtn").onclick = async () => {
+  document.getElementById("events").innerHTML = "";
+  cursor = 0;
+  runId = null;
+  if (pollTimer) clearTimeout(pollTimer);
+
+  document.getElementById("topology").innerHTML = "";
+
+  const body = {
+    config_path: document.getElementById("config").value,
+    routing: document.getElementById("routing").value,
+    seed: parseInt(document.getElementById("seed").value || "7"),
+    until_ms: parseFloat(document.getElementById("until").value || "15000")
+  };
+  const r = await fetch("/api/run", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)}).then(r=>r.json());
+  runId = r.run_id;
+  document.getElementById("status").textContent = "Started run_id=" + runId;
+
+  // initial topology draw
+  const topo = await fetch(`/api/topology/${runId}`).then(r=>r.json());
+  renderTopo(topo);
+
+  poll();
+};
+
+document.getElementById("clearBtn").onclick = () => {
+  document.getElementById("events").innerHTML = "";
+};
+</script>
+</body>
+</html>
